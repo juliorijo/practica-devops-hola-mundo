@@ -1,0 +1,125 @@
+name: Publish and deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.name }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Docker Hub configuration
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          test -n "$DOCKERHUB_USERNAME" || { echo "::error::Missing DOCKERHUB_USERNAME secret"; exit 1; }
+          test -n "$DOCKERHUB_TOKEN" || { echo "::error::Missing DOCKERHUB_TOKEN secret"; exit 1; }
+      - name: Set image name
+        id: image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: echo "name=docker.io/${DOCKERHUB_USERNAME}/practica-devops-hola-mundo" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and publish
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ github.sha }}
+            ${{ steps.image.outputs.name }}:latest
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+      RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+      IMAGE: ${{ needs.publish.outputs.image }}@${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Check Render configuration
+        run: |
+          test -n "$RENDER_API_KEY" || { echo "::error::Missing RENDER_API_KEY secret"; exit 1; }
+          test -n "$RENDER_SERVICE_ID" || { echo "::error::Missing RENDER_SERVICE_ID variable"; exit 1; }
+      - name: Request deployment of the published image
+        id: deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          requested_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          payload=$(jq -n --arg image "$IMAGE" '{imageUrl: $image}')
+          response=$(curl --fail --silent --show-error --max-time 60 \
+            --write-out $'\n%{http_code}' \
+            -X POST "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys" \
+            -H "Authorization: Bearer ${RENDER_API_KEY}" \
+            -H "Content-Type: application/json" \
+            --data "$payload")
+          http_status=${response##*$'\n'}
+          body=${response%$'\n'*}
+          deploy_id=$(jq -r '.id // empty' <<< "$body")
+          if [[ -z "$deploy_id" && "$http_status" == 202 ]]; then
+            for attempt in $(seq 1 20); do
+              deploys=$(curl --fail --silent --show-error --max-time 30 \
+                --get "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys" \
+                -H "Authorization: Bearer ${RENDER_API_KEY}" \
+                --data-urlencode "createdAfter=${requested_at}" \
+                --data-urlencode "limit=20")
+              deploy_id=$(jq -r --arg image "$IMAGE" \
+                '[.[] | .deploy | select(.image.ref == $image)] | first | .id // empty' \
+                <<< "$deploys")
+              [[ -n "$deploy_id" ]] && break
+              sleep 5
+            done
+          fi
+          test -n "$deploy_id" || { echo "::error::Render accepted or returned a deployment response without a trackable deploy ID"; exit 1; }
+          echo "id=$deploy_id" >> "$GITHUB_OUTPUT"
+          echo "Render returned HTTP $http_status for deployment $deploy_id. It is not live yet." >> "$GITHUB_STEP_SUMMARY"
+      - name: Wait for Render to finish
+        env:
+          DEPLOY_ID: ${{ steps.deploy.outputs.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 80); do
+            response=$(curl --fail --silent --show-error --max-time 30 \
+              "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys/${DEPLOY_ID}" \
+              -H "Authorization: Bearer ${RENDER_API_KEY}")
+            status=$(jq -er '.status' <<< "$response")
+            echo "Render deployment status: $status"
+            case "$status" in
+              live)
+                echo "Render deployment $DEPLOY_ID is live." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+              created|queued|build_in_progress|pre_deploy_in_progress|update_in_progress)
+                sleep 15
+                ;;
+              *)
+                echo "::error::Render deployment ended or returned an unexpected status: $status"
+                exit 1
+                ;;
+            esac
+          done
+          echo "::error::Timed out waiting for Render. Deployment was requested, but completion was not confirmed."
+          exit 1
